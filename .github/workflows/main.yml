@@ -1,0 +1,1575 @@
+name: Build ULTRON APK
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/build.yml']
+permissions:
+  contents: read
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      HAS_KEY: ${{ secrets.KEYSTORE_BASE64 != '' && github.event_name != 'pull_request' }}
+      MODEL: vosk-model-small-en-us-0.15
+    steps:
+      - name: Create the full ULTRON project
+        shell: bash
+        run: |
+          mkdir -p app
+          cat > app/build.gradle.kts <<'ULTRON_EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          val keystore: String? = System.getenv("KEYSTORE_FILE")
+
+          android {
+              signingConfigs {
+                  if (keystore != null) create("release") {
+                      storeFile = file(keystore)
+                      storePassword = System.getenv("KEYSTORE_PASSWORD")
+                      keyAlias = System.getenv("KEY_ALIAS")
+                      keyPassword = System.getenv("KEY_PASSWORD")
+                  }
+              }
+              buildTypes {
+                  getByName("release") { signingConfig = signingConfigs.findByName("release") }
+              }
+              lint { checkReleaseBuilds = false }
+              namespace = "com.ultron.ai"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.ultron.ai"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "0.1"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation("net.java.dev.jna:jna:5.13.0@aar")
+              implementation("com.alphacephei:vosk-android:0.3.47@aar")
+          }
+          ULTRON_EOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'ULTRON_EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
+              <queries>
+                  <intent>
+                      <action android:name="android.intent.action.MAIN" />
+                      <category android:name="android.intent.category.LAUNCHER" />
+                  </intent>
+                  <intent><action android:name="android.speech.RecognitionService" /></intent>
+                  <intent><action android:name="android.intent.action.TTS_SERVICE" /></intent>
+              </queries>
+              <application android:allowBackup="false" android:label="ULTRON AI" android:icon="@drawable/icon"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <activity android:name=".BusinessActivity" android:exported="false" />
+                  <service android:name=".VoiceService" android:exported="false"
+                      android:foregroundServiceType="microphone" />
+              </application>
+          </manifest>
+          ULTRON_EOF
+          mkdir -p app/src/main/java/com/ultron/ai
+          cat > app/src/main/java/com/ultron/ai/AppBuilder.kt <<'ULTRON_EOF'
+          package com.ultron.ai
+
+          import android.content.Context
+          import java.io.OutputStream
+          import java.util.zip.ZipEntry
+          import java.util.zip.ZipOutputStream
+
+          /** Generates a list-style Android project from a built-in template. It does not build an APK. */
+          object AppBuilder {
+              private val request = Regex("^(create|make|build) .*\\b(app|application)\\b.*")
+
+              fun matches(text: String) = request.matches(text.lowercase())
+
+              fun prepare(context: Context, text: String): String {
+                  val lower = text.lowercase()
+                  if (listOf("grocery", "shopping", "todo", "to-do", "to do", "checklist", "list").none { it in lower }) {
+                      return "I can only generate list apps for now, such as grocery, to-do or checklist."
+                  }
+                  val title = when {
+                      "grocery" in lower -> "Grocery List"
+                      "shopping" in lower -> "Shopping List"
+                      "checklist" in lower -> "Checklist"
+                      else -> "To Do List"
+                  }
+                  context.getSharedPreferences("builder", Context.MODE_PRIVATE).edit().putString("title", title).apply()
+                  return "$title source is ready. Tap Export app project. No APK has been built yet."
+              }
+
+              fun title(context: Context): String? =
+                  context.getSharedPreferences("builder", Context.MODE_PRIVATE).getString("title", null)
+
+              fun export(title: String, output: OutputStream) {
+                  ZipOutputStream(output).use { zip ->
+                      for ((path, content) in files(title)) {
+                          zip.putNextEntry(ZipEntry(path))
+                          zip.write(content.toByteArray())
+                          zip.closeEntry()
+                      }
+                  }
+              }
+
+              private fun files(title: String) = mapOf(
+                  "settings.gradle.kts" to """
+                      pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+                      dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+                      include(":app")
+                  """.trimIndent(),
+                  "build.gradle.kts" to """
+                      plugins {
+                          id("com.android.application") version "8.5.2" apply false
+                          id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+                      }
+                  """.trimIndent(),
+                  "app/build.gradle.kts" to """
+                      plugins {
+                          id("com.android.application")
+                          id("org.jetbrains.kotlin.android")
+                      }
+                      android {
+                          namespace = "com.example.listapp"
+                          compileSdk = 34
+                          defaultConfig {
+                              applicationId = "com.example.listapp"
+                              minSdk = 26
+                              targetSdk = 34
+                              versionCode = 1
+                              versionName = "1.0"
+                          }
+                          compileOptions {
+                              sourceCompatibility = JavaVersion.VERSION_17
+                              targetCompatibility = JavaVersion.VERSION_17
+                          }
+                          kotlinOptions { jvmTarget = "17" }
+                      }
+                  """.trimIndent(),
+                  "app/src/main/AndroidManifest.xml" to """
+                      <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+                          <application android:label="$title" android:theme="@android:style/Theme.Material">
+                              <activity android:name=".MainActivity" android:exported="true">
+                                  <intent-filter>
+                                      <action android:name="android.intent.action.MAIN" />
+                                      <category android:name="android.intent.category.LAUNCHER" />
+                                  </intent-filter>
+                              </activity>
+                          </application>
+                      </manifest>
+                  """.trimIndent(),
+                  "app/src/main/java/com/example/listapp/MainActivity.kt" to """
+                      package com.example.listapp
+
+                      import android.app.Activity
+                      import android.os.Bundle
+                      import android.widget.ArrayAdapter
+                      import android.widget.Button
+                      import android.widget.EditText
+                      import android.widget.LinearLayout
+                      import android.widget.ListView
+
+                      class MainActivity : Activity() {
+                          override fun onCreate(savedInstanceState: Bundle?) {
+                              super.onCreate(savedInstanceState)
+                              val prefs = getPreferences(MODE_PRIVATE)
+                              val items = prefs.getString("items", "")!!.split("\n").filter { it.isNotEmpty() }.toMutableList()
+                              val adapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, items)
+                              fun save() = prefs.edit().putString("items", items.joinToString("\n")).apply()
+                              val input = EditText(this)
+                              input.hint = "New item (long press an item to remove it)"
+                              val add = Button(this)
+                              add.text = "Add item"
+                              add.setOnClickListener {
+                                  val value = input.text.toString().trim()
+                                  if (value.isNotEmpty()) {
+                                      adapter.add(value)
+                                      save()
+                                      input.setText("")
+                                  }
+                              }
+                              val list = ListView(this)
+                              list.adapter = adapter
+                              list.setOnItemLongClickListener { _, _, position, _ ->
+                                  items.removeAt(position)
+                                  adapter.notifyDataSetChanged()
+                                  save()
+                                  true
+                              }
+                              val root = LinearLayout(this)
+                              root.orientation = LinearLayout.VERTICAL
+                              root.fitsSystemWindows = true
+                              root.addView(input)
+                              root.addView(add)
+                              root.addView(list)
+                              setContentView(root)
+                          }
+                      }
+                  """.trimIndent(),
+                  ".github/workflows/android.yml" to """
+                      name: Build APK
+                      on: [push, workflow_dispatch]
+                      jobs:
+                        build:
+                          runs-on: ubuntu-latest
+                          steps:
+                            - uses: actions/checkout@v4
+                            - uses: actions/setup-java@v4
+                              with: { distribution: temurin, java-version: '17' }
+                            - uses: gradle/actions/setup-gradle@v4
+                              with: { gradle-version: '8.7' }
+                            - run: gradle assembleDebug --no-daemon
+                            - uses: actions/upload-artifact@v4
+                              with:
+                                name: app-debug
+                                path: app/build/outputs/apk/debug/app-debug.apk
+                  """.trimIndent()
+              )
+          }
+          ULTRON_EOF
+          mkdir -p app/src/main/java/com/ultron/ai
+          cat > app/src/main/java/com/ultron/ai/Assistant.kt <<'ULTRON_EOF'
+          package com.ultron.ai
+
+          import android.content.Context
+          import android.content.Intent
+          import android.provider.Settings
+          import android.os.Handler
+          import android.os.Looper
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.util.concurrent.Executors
+
+          /** Routes a request: memory, security checks, phone commands, then online AI. */
+          object Assistant {
+              private val worker = Executors.newSingleThreadExecutor()
+              private val main = Handler(Looper.getMainLooper())
+
+              fun ask(context: Context, input: String, reply: (String) -> Unit) {
+                  val text = input.trim().replace(Regex("^ultron[, ]*", RegexOption.IGNORE_CASE), "")
+                  val lower = text.lowercase()
+                  val prefs = context.getSharedPreferences("ai", Context.MODE_PRIVATE)
+                  val spoken = voiceBusiness(context, text)
+                  if (spoken != null) {
+                      reply(spoken)
+                      return
+                  }
+                  when {
+                      business.matches(lower) -> reply(openBusiness(context, lower))
+                      AppBuilder.matches(text) -> reply(AppBuilder.prepare(context, text))
+                      lower.startsWith("remember ") -> {
+                          val memory = prefs.getString("memory", "") + text.substring(9) + "\n"
+                          prefs.edit().putString("memory", memory).apply()
+                          reply("Saved to memory.")
+                      }
+                      lower == "what do you remember" ->
+                          reply(prefs.getString("memory", "")!!.ifBlank { "Nothing saved." })
+                      lower == "forget everything" -> {
+                          reply("For safety, use Delete all data in the app.")
+                      }
+                      lower.startsWith("check website ") || lower.startsWith("dns ") -> background(reply) {
+                          val host = lower.removePrefix("check website ").removePrefix("dns ")
+                              .replace(" dot ", ".").replace(" ", "")
+                              .removePrefix("https://").substringBefore("/")
+                          if (lower.startsWith("dns ")) CyberSentinelIntegration.dns(host)
+                          else CyberSentinelIntegration.website(host)
+                      }
+                      else -> {
+                          val local = Commands(context).run(english(text))
+                          if (local != Commands.UNKNOWN) reply(local)
+                          else background(reply) { online(context.applicationContext, text) }
+                      }
+                  }
+              }
+
+              private val business =
+                  Regex("^(start|show|open|find|create|prepare|make|build) .*(business|client|chatbot|proposal|workflow).*")
+
+              private fun openBusiness(context: Context, text: String): String {
+                  if (context is VoiceService && !Settings.canDrawOverlays(context)) {
+                      return "Please allow display over other apps in ULTRON first."
+                  }
+                  val section = when {
+                      "chatbot" in text -> "website"
+                      "workflow" in text -> "templates"
+                      "proposal" in text -> "Lead"
+                      "client" in text -> "find"
+                      else -> "home"
+                  }
+                  context.startActivity(Intent(context, BusinessActivity::class.java).putExtra("section", section)
+                      .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP))
+                  return "Opening your business tools."
+              }
+
+              fun draft(context: Context, instructions: String, details: String, reply: (String) -> Unit) {
+                  val app = context.applicationContext
+                  background(reply) { online(app, details, instructions) }
+              }
+
+              private fun english(text: String) = listOf(
+                  "टॉर्च" to "torch", "बंद" to "off", "कैमरा" to "camera", "समय" to "time", "तारीख" to "date",
+                  "खोलो" to "kholo", "यूट्यूब" to "youtube", "व्हाट्सएप" to "whatsapp", "क्रोम" to "chrome"
+              ).fold(text) { result, (hindi, english) -> result.replace(hindi, english) }
+
+              /** Hands-free business entries and reports. Returns null for anything else. */
+              private fun voiceBusiness(context: Context, text: String): String? {
+                  val lower = text.lowercase().trim().trimEnd('.', '?', '।')
+                  val store = BusinessStore(context)
+                  fun kind(name: String) = store.kinds.first { it.name == name }
+
+                  if (lower in listOf("business report", "tell business report", "बिज़नेस रिपोर्ट", "बिजनेस रिपोर्ट")) {
+                      return store.report()
+                  }
+                  val lead = Regex("^(add lead|new lead|लीड जोड़ो) (.+)").find(lower)
+                  if (lead != null) {
+                      val name = lead.groupValues[2]
+                      store.add(kind("Lead"), listOf(name, "", ""))
+                      return "Lead $name saved."
+                  }
+                  val money = Regex("^(add expense|add income|खर्च जोड़ो|कमाई जोड़ो) (?:of )?(?:rs\\.? |₹ ?)?([0-9][0-9,]*)(.*)").find(lower)
+                  if (money != null) {
+                      val amount = money.groupValues[2].replace(",", "")
+                      val note = money.groupValues[3].replace(",", " ").trim()
+                          .removePrefix("rupees").removePrefix("रुपये").trim().removePrefix("for ").ifEmpty { "Voice entry" }
+                      val income = money.groupValues[1] == "add income" || money.groupValues[1] == "कमाई जोड़ो"
+                      val target = kind(if (income) "Invoice" else "Expense")
+                      val values = if (income) listOf(note, "$note, 1, $amount", "") else listOf(note, amount)
+                      store.add(target, values)
+                      val saved = store.all().maxByOrNull { it.getLong("id") } ?: return "Could not save."
+                      store.save(saved.put("status", "Paid"))
+                      return (if (income) "Income" else "Expense") + " of $amount saved."
+                  }
+                  return null
+              }
+
+              private fun background(reply: (String) -> Unit, work: () -> String) {
+                  worker.execute {
+                      val result = try {
+                          work()
+                      } catch (e: Exception) {
+                          "Request failed: ${e.message}"
+                      }
+                      main.post { reply(result) }
+                  }
+              }
+
+              private fun message(role: String, content: String) =
+                  JSONObject().put("role", role).put("content", content)
+
+              private fun online(context: Context, text: String, task: String? = null): String {
+                  val prefs = context.getSharedPreferences("ai", Context.MODE_PRIVATE)
+                  val url = prefs.getString("url", "")!!
+                  val key = KeyVault.load(context)
+                  if (!url.startsWith("https://") || key == null) return "Set up your provider in AI settings first."
+                  val history = JSONArray(if (task == null) prefs.getString("history", "[]") else "[]")
+                  val system = task ?: ("You are ULTRON, a concise assistant. Reply in the user's language, Hindi or English. " +
+                      "You cannot perform phone actions in this chat. Facts the user asked you to remember:\n" +
+                      prefs.getString("memory", ""))
+                  val messages = JSONArray().put(message("system", system))
+                  for (i in 0 until history.length()) messages.put(history.getJSONObject(i))
+                  messages.put(message("user", text))
+                  val body = JSONObject().put("model", prefs.getString("model", "")).put("messages", messages)
+
+                  val connection = URL(url).openConnection() as HttpURLConnection
+                  try {
+                      connection.requestMethod = "POST"
+                      connection.instanceFollowRedirects = false
+                      connection.connectTimeout = 15000
+                      connection.readTimeout = 60000
+                      connection.doOutput = true
+                      connection.setRequestProperty("Content-Type", "application/json")
+                      connection.setRequestProperty("Authorization", "Bearer $key")
+                      connection.outputStream.use { it.write(body.toString().toByteArray()) }
+                      if (connection.responseCode != 200) return "Provider returned error ${connection.responseCode}."
+                      val response = connection.inputStream.bufferedReader().use { it.readText() }
+                      val answer = JSONObject(response).getJSONArray("choices").getJSONObject(0)
+                          .getJSONObject("message").getString("content")
+                      history.put(message("user", text)).put(message("assistant", answer))
+                      while (history.length() > 10) history.remove(0)
+                      if (task == null) prefs.edit().putString("history", history.toString()).apply()
+                      return answer
+                  } finally {
+                      connection.disconnect()
+                  }
+              }
+          }
+          ULTRON_EOF
+          mkdir -p app/src/main/java/com/ultron/ai
+          cat > app/src/main/java/com/ultron/ai/BusinessActivity.kt <<'ULTRON_EOF'
+          package com.ultron.ai
+
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.content.ClipData
+          import android.content.ClipboardManager
+          import android.content.Intent
+          import android.graphics.Color
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.CalendarContract
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+          import org.json.JSONObject
+          import java.text.SimpleDateFormat
+          import java.util.Locale
+
+          class BusinessActivity : Activity() {
+              private lateinit var store: BusinessStore
+              private lateinit var dashboard: TextView
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  store = BusinessStore(this)
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(32, 32, 32, 32)
+                  }
+                  dashboard = TextView(this).apply {
+                      setTextColor(Color.WHITE)
+                      textSize = 16f
+                  }
+                  root.addView(dashboard)
+                  store.kinds.forEach { kind -> root.addView(button("${kind.name} records") { list(kind) }) }
+                  root.addView(button("Find potential clients") { findClients() })
+                  root.addView(button("Build website with chatbot") { website() })
+                  root.addView(button("Workflow templates") { templates() })
+                  root.addView(button("Share report") { share(store.report()) })
+                  setContentView(ScrollView(this).apply {
+                      setBackgroundColor(Color.BLACK)
+                      fitsSystemWindows = true
+                      addView(root)
+                  })
+                  refresh()
+                  when (val section = intent.getStringExtra("section")) {
+                      "find" -> findClients()
+                      "website" -> website()
+                      "templates" -> templates()
+                      else -> store.kinds.firstOrNull { it.name == section }?.let { list(it) }
+                  }
+              }
+
+              private fun refresh() {
+                  dashboard.text = store.report()
+              }
+
+              private fun button(label: String, action: () -> Unit) = Button(this).apply {
+                  text = label
+                  setOnClickListener { action() }
+              }
+
+              private fun toast(message: String) = Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+
+              private fun menu(title: String, options: List<String>, chosen: (Int) -> Unit) {
+                  AlertDialog.Builder(this).setTitle(title)
+                      .setItems(options.toTypedArray()) { _, index -> chosen(index) }
+                      .setNegativeButton("Close", null).show()
+              }
+
+              private fun confirm(title: String, message: String, yes: () -> Unit) {
+                  AlertDialog.Builder(this).setTitle(title).setMessage(message)
+                      .setPositiveButton("Approve") { _, _ -> yes() }
+                      .setNegativeButton("Cancel", null).show()
+              }
+
+              private fun form(title: String, labels: List<String>, done: (List<String>) -> Unit) {
+                  val inputs = labels.map { label -> EditText(this).apply { hint = label } }
+                  val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  inputs.forEach { box.addView(it) }
+                  AlertDialog.Builder(this).setTitle(title)
+                      .setView(ScrollView(this).apply { addView(box) })
+                      .setPositiveButton("Save") { _, _ ->
+                          val values = inputs.map { it.text.toString().trim() }
+                          if (values.first().isEmpty()) toast("Not saved: ${labels.first()} is required.")
+                          else done(values)
+                      }
+                      .setNegativeButton("Cancel", null).show()
+              }
+
+              private fun list(kind: Kind) {
+                  val records = store.all().filter { it.getString("kind") == kind.name }.sortedByDescending { it.getLong("id") }
+                  val names = listOf("+ Add new") + records.map { "${store.value(it, 0)} (${it.getString("status")})" }
+                  menu(kind.name, names) { index ->
+                      if (index == 0) form("New ${kind.name}", kind.fields) {
+                          store.add(kind, it)
+                          refresh()
+                      } else open(kind, records[index - 1])
+                  }
+              }
+
+              private fun open(kind: Kind, record: JSONObject) {
+                  val task = when (kind.name) {
+                      "Lead" -> "Draft proposal"
+                      "Inquiry" -> "Draft support reply"
+                      else -> "Draft email"
+                  }
+                  val options = mutableListOf("View and share", "Change status", task, "Delete")
+                  if (kind.name == "Appointment") options.add("Add to calendar")
+                  menu(store.value(record, 0), options) { index ->
+                      when (options[index]) {
+                          "View and share" -> preview(store.describe(record))
+                          "Change status" -> menu("Status", kind.statuses) { i ->
+                              confirm("Change status?", "Mark as ${kind.statuses[i]}") {
+                                  store.save(record.put("status", kind.statuses[i]))
+                                  refresh()
+                              }
+                          }
+                          "Delete" -> confirm("Delete record?", "This cannot be undone.") {
+                              store.delete(record)
+                              refresh()
+                          }
+                          "Add to calendar" -> calendar(record)
+                          else -> draft(task, store.describe(record))
+                      }
+                  }
+              }
+
+              private fun draft(task: String, details: String) {
+                  confirm("Send to your AI provider?", details) {
+                      toast("Drafting...")
+                      val instructions = "You write short, honest business text. $task from the record. " +
+                          "Do not invent prices, results, credentials or commitments."
+                      Assistant.draft(this, instructions, details) { if (!isFinishing && !isDestroyed) preview(it) }
+                  }
+              }
+
+              private fun preview(text: String) {
+                  AlertDialog.Builder(this).setTitle("Review before sending").setMessage(text)
+                      .setPositiveButton("Share") { _, _ -> share(text) }
+                      .setNeutralButton("Copy") { _, _ ->
+                          getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("ULTRON", text))
+                      }
+                      .setNegativeButton("Close", null).show()
+              }
+
+              private fun share(text: String) {
+                  val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text)
+                  startActivity(Intent.createChooser(send, "Share with"))
+              }
+
+              private fun calendar(record: JSONObject) {
+                  try {
+                      val format = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).apply { isLenient = false }
+                      val start = format.parse(store.value(record, 1))!!.time
+                      startActivity(Intent(Intent.ACTION_INSERT, CalendarContract.Events.CONTENT_URI)
+                          .putExtra(CalendarContract.Events.TITLE, "Meeting: " + store.value(record, 0))
+                          .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, start)
+                          .putExtra(CalendarContract.EXTRA_EVENT_END_TIME, start + 3600000L))
+                  } catch (e: Exception) {
+                      toast("Check the date format and that a calendar app is installed.")
+                  }
+              }
+
+              private fun findClients() {
+                  form("Search public listings", listOf("Business type", "City")) { (type, city) ->
+                      try {
+                          val query = Uri.encode("$type in $city")
+                          startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/maps/search/$query")))
+                          toast("Check which have no website, then add them under Lead records.")
+                      } catch (e: Exception) {
+                          toast("No browser or maps app found.")
+                      }
+                  }
+              }
+
+              private fun website() {
+                  form("Website with chatbot", listOf("Business name", "About", "FAQ lines: keyword, keyword = answer")) {
+                      getPreferences(MODE_PRIVATE).edit().putString("site", SiteBuilder.build(it[0], it[1], it[2])).apply()
+                      startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                          .setType("text/html").putExtra(Intent.EXTRA_TITLE, "index.html"), 3)
+                  }
+              }
+
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  val uri = data?.data ?: return
+                  if (requestCode != 3 || resultCode != RESULT_OK) return
+                  try {
+                      val html = getPreferences(MODE_PRIVATE).getString("site", "")!!
+                      contentResolver.openOutputStream(uri)!!.use { it.write(html.toByteArray()) }
+                      toast("Website saved. Open it to test before giving it to a client.")
+                  } catch (e: Exception) {
+                      toast("Export failed: ${e.message}")
+                  }
+              }
+
+              private fun templates() {
+                  val templates = listOf(
+                      "Website project" to "1. Collect content\n2. Build page\n3. Client review\n4. Publish\n5. Send invoice",
+                      "Chatbot project" to "1. Collect FAQs\n2. Build chatbot\n3. Test answers\n4. Hand over\n5. Send invoice",
+                      "Automation project" to "1. Map current steps\n2. Choose trigger and actions\n3. Test\n4. Train client\n5. Send invoice"
+                  )
+                  menu("Templates", templates.map { it.first }) { index ->
+                      val (name, steps) = templates[index]
+                      form(name, listOf("Client")) {
+                          store.add(store.kinds.first { kind -> kind.name == "Project" }, listOf(it[0], name, steps))
+                          refresh()
+                      }
+                  }
+              }
+          }
+          ULTRON_EOF
+          mkdir -p app/src/main/java/com/ultron/ai
+          cat > app/src/main/java/com/ultron/ai/BusinessStore.kt <<'ULTRON_EOF'
+          package com.ultron.ai
+
+          import android.content.Context
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.math.BigDecimal
+
+          class Kind(val name: String, val fields: List<String>, val statuses: List<String>)
+
+          /** Business records kept in this app's private storage. */
+          class BusinessStore(context: Context) {
+              private val prefs = context.getSharedPreferences("business", Context.MODE_PRIVATE)
+              private val money = listOf("Client", "Items (one per line: item, quantity, price)", "Note")
+
+              val kinds = listOf(
+                  Kind("Lead", listOf("Business", "Contact", "Need"), listOf("New", "Contacted", "Won", "Lost")),
+                  Kind("Inquiry", listOf("Customer", "Question"), listOf("Open", "Answered", "Closed")),
+                  Kind("Appointment", listOf("Client", "Date and time (2027-01-31 15:00)", "Purpose"), listOf("Booked", "Done", "Cancelled")),
+                  Kind("Project", listOf("Client", "Project", "Steps"), listOf("Planned", "Active", "Delivered")),
+                  Kind("Expense", listOf("Description", "Amount"), listOf("Planned", "Paid")),
+                  Kind("Quotation", money, listOf("Draft", "Sent", "Accepted", "Rejected")),
+                  Kind("Invoice", money, listOf("Unpaid", "Paid", "Cancelled"))
+              )
+
+              fun all(): List<JSONObject> {
+                  val array = JSONArray(prefs.getString("records", "[]"))
+                  return List(array.length()) { array.getJSONObject(it) }
+              }
+
+              fun save(record: JSONObject) {
+                  val records = all().filter { it.getLong("id") != record.getLong("id") } + record
+                  write(records)
+              }
+
+              fun delete(record: JSONObject) = write(all().filter { it.getLong("id") != record.getLong("id") })
+
+              private fun write(records: List<JSONObject>) {
+                  prefs.edit().putString("records", JSONArray(records).toString()).apply()
+              }
+
+              fun add(kind: Kind, values: List<String>) = save(
+                  JSONObject().put("id", System.currentTimeMillis()).put("kind", kind.name)
+                      .put("status", kind.statuses.first()).put("values", JSONArray(values))
+              )
+
+              fun value(record: JSONObject, index: Int): String = record.getJSONArray("values").optString(index)
+
+              /** Returns null if any item line is malformed. */
+              fun total(items: String): BigDecimal? {
+                  var sum = BigDecimal.ZERO
+                  for (line in items.lines().filter { it.isNotBlank() }) {
+                      val parts = line.split(",").map { it.trim() }
+                      if (parts.size < 3) return null
+                      val quantity = parts[parts.size - 2].toBigDecimalOrNull() ?: return null
+                      val price = parts.last().toBigDecimalOrNull() ?: return null
+                      sum += quantity * price
+                  }
+                  return sum
+              }
+
+              fun describe(record: JSONObject): String {
+                  val kind = kinds.first { it.name == record.getString("kind") }
+                  val body = kind.fields.indices.joinToString("\n") {
+                      kind.fields[it].substringBefore(" (") + ": " + value(record, it)
+                  }
+                  val total = if (kind.fields == money) "\nTotal: " + (total(value(record, 1)) ?: "check item lines") else ""
+                  return "${kind.name} #${record.getLong("id")}\nStatus: ${record.getString("status")}\n$body$total"
+              }
+
+              fun report(): String {
+                  val records = all()
+                  fun sum(status: String) = records
+                      .filter { it.getString("kind") == "Invoice" && it.getString("status") == status }
+                      .fold(BigDecimal.ZERO) { acc, r -> acc + (total(value(r, 1)) ?: BigDecimal.ZERO) }
+                  val counts = kinds.joinToString("\n") { kind ->
+                      val mine = records.filter { it.getString("kind") == kind.name }
+                      val detail = mine.groupingBy { it.getString("status") }.eachCount()
+                          .entries.joinToString { "${it.value} ${it.key}" }
+                      "${kind.name}: ${mine.size} $detail"
+                  }
+                  val expenses = records
+                      .filter { it.getString("kind") == "Expense" && it.getString("status") == "Paid" }
+                      .fold(BigDecimal.ZERO) { acc, r -> acc + (value(r, 1).toBigDecimalOrNull() ?: BigDecimal.ZERO) }
+                  return "$counts\nRevenue: ${sum("Paid")}\nOutstanding: ${sum("Unpaid")}" +
+                      "\nExpenses: $expenses\nNet: ${sum("Paid") - expenses}"
+              }
+          }
+          ULTRON_EOF
+          mkdir -p app/src/main/java/com/ultron/ai
+          cat > app/src/main/java/com/ultron/ai/Commands.kt <<'ULTRON_EOF'
+          package com.ultron.ai
+
+          import android.content.Context
+          import android.content.Intent
+          import android.hardware.camera2.CameraCharacteristics
+          import android.hardware.camera2.CameraManager
+          import android.net.Uri
+          import android.net.ConnectivityManager
+          import android.net.NetworkCapabilities
+          import android.os.BatteryManager
+          import android.provider.AlarmClock
+          import android.provider.MediaStore
+          import android.provider.Settings
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+
+          /** Offline command processing. Calls and messages are only prepared; the user confirms them. */
+          class Commands(private val context: Context) {
+              companion object { const val UNKNOWN = "unknown" }
+
+              fun run(input: String): String {
+                  val text = input.lowercase(Locale.ROOT).replace("ultron", "").trim()
+                  return try {
+                      handle(text)
+                  } catch (e: Exception) {
+                      "I could not do that: ${e.message}"
+                  }
+              }
+
+              private fun handle(text: String): String {
+                  val words = text.split(" ")
+                  return when {
+                      "flashlight" in text || "torch" in text -> torch("off" !in words && "band" !in words)
+                      "alarm" in text || (text.startsWith("remind me") && " at " in text) -> alarm(text)
+                      text.startsWith("call ") -> {
+                          val number = text.removePrefix("call ").filter { it.isDigit() || it == '+' }
+                          if (number.isEmpty()) "Say the phone number after call."
+                          else open(Intent(Intent.ACTION_DIAL, Uri.parse("tel:$number")), "Press call to confirm.")
+                      }
+                      text.startsWith("message ") -> open(
+                          Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:"))
+                              .putExtra("sms_body", text.removePrefix("message ")),
+                          "Message drafted. Choose a contact and press send."
+                      )
+                      "camera" in text -> open(Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA), "Opening camera.")
+                      "settings" in text -> open(Intent(Settings.ACTION_SETTINGS), "Opening settings.")
+                      "battery" in words -> "Battery is at " + context.getSystemService(BatteryManager::class.java)
+                          .getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) + " percent."
+                      "network" in words || text == "internet status" -> network()
+                      text.startsWith("open ") && ("." in text || " dot " in text) -> {
+                          val site = text.removePrefix("open ").removePrefix("website ").replace(" dot ", ".")
+                              .replace(" ", "").removePrefix("https://")
+                          open(Intent(Intent.ACTION_VIEW, Uri.parse("https://$site")), "Opening $site.")
+                      }
+                      text.startsWith("open ") -> app(text.removePrefix("open ").trim())
+                      text.endsWith(" kholo") -> app(text.removeSuffix(" kholo").trim())
+                      "time" in words || "samay" in words ->
+                          "It is " + SimpleDateFormat("h:mm a", Locale.US).format(Date())
+                      "date" in words || "tareekh" in words ->
+                          "Today is " + SimpleDateFormat("EEEE, d MMMM yyyy", Locale.US).format(Date())
+                      else -> UNKNOWN
+                  }
+              }
+
+              private fun network(): String {
+                  val manager = context.getSystemService(ConnectivityManager::class.java)
+                  val active = manager.getNetworkCapabilities(manager.activeNetwork)
+                  return when {
+                      active == null -> "You are offline."
+                      active.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Connected over Wi-Fi."
+                      active.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "Connected over mobile data."
+                      else -> "A network is connected."
+                  }
+              }
+
+              private fun open(intent: Intent, reply: String): String {
+                  if (!Settings.canDrawOverlays(context) && context is VoiceService) {
+                      return "Please allow display over other apps in ULTRON first."
+                  }
+                  context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                  return reply
+              }
+
+              private fun app(name: String): String {
+                  if (name.isEmpty()) return "Which app?"
+                  val pm = context.packageManager
+                  val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                  val apps = pm.queryIntentActivities(launcher, 0)
+                  val match = apps.firstOrNull { it.loadLabel(pm).toString().equals(name, true) }
+                      ?: apps.firstOrNull { it.loadLabel(pm).toString().contains(name, true) }
+                      ?: return "I could not find $name."
+                  val intent = pm.getLaunchIntentForPackage(match.activityInfo.packageName)
+                      ?: return "I cannot open $name."
+                  return open(intent, "Opening $name.")
+              }
+
+              private fun torch(on: Boolean): String {
+                  val manager = context.getSystemService(CameraManager::class.java)
+                  val id = manager.cameraIdList.firstOrNull {
+                      manager.getCameraCharacteristics(it).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                  } ?: return "This phone has no flashlight."
+                  manager.setTorchMode(id, on)
+                  return if (on) "Flashlight on." else "Flashlight off."
+              }
+
+              private fun alarm(text: String): String {
+                  val m = Regex("(\\d{1,2})(?:[: ](\\d{2}))?\\s*(a\\.?m|p\\.?m)?").find(if (text.startsWith("remind me")) text.substringAfterLast(" at ") else text)
+                      ?: return "Say a time, like set alarm for 7:30 a.m."
+                  var hour = m.groupValues[1].toInt()
+                  val minute = m.groupValues[2].toIntOrNull() ?: 0
+                  val half = m.groupValues[3]
+                  if (half.startsWith("p") && hour < 12) hour += 12
+                  if (half.startsWith("a") && hour == 12) hour = 0
+                  if (hour > 23 || minute > 59) return "That time is not valid."
+                  val intent = Intent(AlarmClock.ACTION_SET_ALARM)
+                      .putExtra(AlarmClock.EXTRA_HOUR, hour)
+                      .putExtra(AlarmClock.EXTRA_MINUTES, minute)
+                  if (text.startsWith("remind me")) {
+                      intent.putExtra(AlarmClock.EXTRA_MESSAGE, text.removePrefix("remind me").substringBeforeLast(" at ").trim())
+                  }
+                  return open(intent, String.format(Locale.US, "Setting alarm for %02d:%02d.", hour, minute))
+              }
+          }
+          ULTRON_EOF
+          mkdir -p app/src/main/java/com/ultron/ai
+          cat > app/src/main/java/com/ultron/ai/CyberSentinelIntegration.kt <<'ULTRON_EOF'
+          package com.ultron.ai
+
+          import java.net.InetAddress
+          import java.net.URL
+          import java.security.cert.X509Certificate
+          import javax.net.ssl.HttpsURLConnection
+
+          /** Passive checks only: a DNS lookup or one ordinary HTTPS request. */
+          object CyberSentinelIntegration {
+              fun dns(host: String): String =
+                  "$host resolves to " + InetAddress.getAllByName(host).joinToString { it.hostAddress ?: "?" }
+
+              fun website(host: String): String {
+                  val connection = URL("https://$host").openConnection() as HttpsURLConnection
+                  try {
+                      connection.requestMethod = "HEAD"
+                      connection.instanceFollowRedirects = false
+                      connection.connectTimeout = 10000
+                      connection.readTimeout = 10000
+                      connection.connect()
+                      val status = connection.responseCode
+                      val certificate = connection.serverCertificates[0] as X509Certificate
+                      val missing = listOf("Strict-Transport-Security", "Content-Security-Policy", "X-Content-Type-Options")
+                          .filter { connection.getHeaderField(it) == null }
+                      return "$host: HTTP $status. Cipher ${connection.cipherSuite}. " +
+                          "Certificate expires ${certificate.notAfter}. Missing headers: " +
+                          missing.joinToString().ifEmpty { "none of those checked" } + "."
+                  } finally {
+                      connection.disconnect()
+                  }
+              }
+
+              fun password(value: String): String {
+                  val kinds = listOf<(Char) -> Boolean>(
+                      { it.isLowerCase() }, { it.isUpperCase() }, { it.isDigit() }, { !it.isLetterOrDigit() }
+                  ).count { value.any(it) }
+                  val common = listOf("password", "123456", "qwerty").any { value.lowercase().contains(it) }
+                  val rating = when {
+                      common || value.length < 8 -> "weak"
+                      value.length >= 14 && kinds >= 3 -> "strong"
+                      else -> "moderate"
+                  }
+                  return "Password looks $rating (basic estimate, not a breach check)."
+              }
+          }
+          ULTRON_EOF
+          mkdir -p app/src/main/java/com/ultron/ai
+          cat > app/src/main/java/com/ultron/ai/KeyVault.kt <<'ULTRON_EOF'
+          package com.ultron.ai
+
+          import android.content.Context
+          import android.security.keystore.KeyGenParameterSpec
+          import android.security.keystore.KeyProperties
+          import android.util.Base64
+          import java.security.KeyStore
+          import javax.crypto.Cipher
+          import javax.crypto.KeyGenerator
+          import javax.crypto.SecretKey
+          import javax.crypto.spec.GCMParameterSpec
+
+          /** Stores the API key encrypted with a key held in the Android Keystore. */
+          object KeyVault {
+              private fun secretKey(): SecretKey {
+                  val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+                  (store.getKey("ultron", null) as? SecretKey)?.let { return it }
+                  val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+                  generator.init(
+                      KeyGenParameterSpec.Builder("ultron", KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                          .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                          .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                          .build()
+                  )
+                  return generator.generateKey()
+              }
+
+              fun save(context: Context, value: String) {
+                  val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                  cipher.init(Cipher.ENCRYPT_MODE, secretKey())
+                  val data = cipher.iv + cipher.doFinal(value.toByteArray())
+                  context.getSharedPreferences("ai", Context.MODE_PRIVATE).edit()
+                      .putString("key", Base64.encodeToString(data, Base64.NO_WRAP)).apply()
+              }
+
+              fun load(context: Context): String? {
+                  val stored = context.getSharedPreferences("ai", Context.MODE_PRIVATE).getString("key", null) ?: return null
+                  return try {
+                      val data = Base64.decode(stored, Base64.NO_WRAP)
+                      val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                      cipher.init(Cipher.DECRYPT_MODE, secretKey(), GCMParameterSpec(128, data, 0, 12))
+                      String(cipher.doFinal(data, 12, data.size - 12))
+                  } catch (e: Exception) {
+                      null
+                  }
+              }
+          }
+          ULTRON_EOF
+          mkdir -p app/src/main/java/com/ultron/ai
+          cat > app/src/main/java/com/ultron/ai/MainActivity.kt <<'ULTRON_EOF'
+          package com.ultron.ai
+
+          import android.Manifest
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.app.KeyguardManager
+          import android.widget.CheckBox
+          import android.text.InputType
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.graphics.Color
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+
+          class MainActivity : Activity() {
+              private lateinit var reactor: ReactorView
+              private lateinit var status: TextView
+              private lateinit var chat: TextView
+              private lateinit var scroll: ScrollView
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setBackgroundColor(Color.BLACK)
+                      setPadding(32, 32, 32, 32)
+                      fitsSystemWindows = true
+                  }
+                  reactor = ReactorView(this)
+                  status = TextView(this).apply {
+                      gravity = Gravity.CENTER
+                      setTextColor(Color.rgb(255, 30, 45))
+                      textSize = 18f
+                  }
+                  chat = TextView(this).apply {
+                      setTextColor(Color.WHITE)
+                      textSize = 16f
+                  }
+                  scroll = ScrollView(this).apply {
+                      isNestedScrollingEnabled = true
+                      addView(chat)
+                  }
+                  val input = EditText(this).apply {
+                      hint = "Type a command"
+                      setTextColor(Color.WHITE)
+                      setHintTextColor(Color.GRAY)
+                      setSingleLine()
+                  }
+                  root.addView(reactor, LinearLayout.LayoutParams(-1, 600))
+                  root.addView(status)
+                  root.addView(scroll, LinearLayout.LayoutParams(-1, 500))
+                  root.addView(input)
+                  root.addView(button("Send") {
+                      val text = input.text.toString().trim()
+                      if (text.isNotEmpty()) {
+                          add("You: $text")
+                          Assistant.ask(this, text) { add("ULTRON: $it") }
+                          input.setText("")
+                      }
+                  })
+                  root.addView(button("Start listening") { start() })
+                  root.addView(button("Stop listening") { stopService(Intent(this, VoiceService::class.java)) })
+                  root.addView(button("Allow opening apps by voice") {
+                      startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                  })
+                  root.addView(button("Battery settings") {
+                      startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                  })
+                  root.addView(button("Business dashboard") { startActivity(Intent(this, BusinessActivity::class.java)) })
+                  root.addView(CheckBox(this).apply {
+                      text = "Strict wake word"
+                      setTextColor(Color.WHITE)
+                      val voice = getSharedPreferences("voice", MODE_PRIVATE)
+                      isChecked = voice.getBoolean("strict", false)
+                      setOnCheckedChangeListener { _, on -> voice.edit().putBoolean("strict", on).apply() }
+                  })
+                  listOf(Triple("handsfree", "Hands-free conversation", true), Triple("hindi", "Hindi voice", false))
+                      .forEach { (name, label, fallback) ->
+                          root.addView(CheckBox(this).apply {
+                              text = label
+                              setTextColor(Color.WHITE)
+                              val voice = getSharedPreferences("voice", MODE_PRIVATE)
+                              isChecked = voice.getBoolean(name, fallback)
+                              setOnCheckedChangeListener { _, on -> voice.edit().putBoolean(name, on).apply() }
+                          })
+                      }
+                  root.addView(button("Delete all data") { requestWipe() })
+                  root.addView(button("AI settings") { aiSettings() })
+                  root.addView(button("Export app project") {
+                      val title = AppBuilder.title(this)
+                      if (title == null) {
+                          add("First ask: create a grocery app.")
+                      } else {
+                          startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT)
+                              .addCategory(Intent.CATEGORY_OPENABLE)
+                              .setType("application/zip")
+                              .putExtra(Intent.EXTRA_TITLE, title.replace(" ", "-") + ".zip"), 2)
+                      }
+                  })
+                  root.addView(button("Check password strength") { passwordCheck() })
+                  setContentView(ScrollView(this).apply {
+                      isFillViewport = true
+                      isNestedScrollingEnabled = true
+                      addView(root)
+                  })
+              }
+
+              private fun field(label: String, value: String, type: Int) = EditText(this).apply {
+                  hint = label
+                  inputType = type
+                  setText(value)
+              }
+
+              private fun aiSettings() {
+                  val prefs = getSharedPreferences("ai", MODE_PRIVATE)
+                  val url = field("Chat completions URL (https)", prefs.getString("url", "")!!, InputType.TYPE_TEXT_VARIATION_URI or InputType.TYPE_CLASS_TEXT)
+                  val model = field("Model name", prefs.getString("model", "")!!, InputType.TYPE_CLASS_TEXT)
+                  val key = field("API key (blank keeps saved key)", "", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+                  val box = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      addView(url)
+                      addView(model)
+                      addView(key)
+                  }
+                  AlertDialog.Builder(this).setTitle("AI provider").setView(box)
+                      .setPositiveButton("Save") { _, _ ->
+                          prefs.edit().putString("url", url.text.toString().trim())
+                              .putString("model", model.text.toString().trim()).apply()
+                          val secret = key.text.toString().trim()
+                          if (secret.isNotEmpty()) KeyVault.save(this, secret)
+                      }
+                      .setNegativeButton("Cancel", null).show()
+              }
+
+              private fun passwordCheck() {
+                  val input = field("Password (not saved or sent)", "", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+                  AlertDialog.Builder(this).setTitle("Password strength").setView(input)
+                      .setPositiveButton("Check") { _, _ -> add(CyberSentinelIntegration.password(input.text.toString())) }
+                      .setNegativeButton("Cancel", null).show()
+              }
+
+              @Suppress("DEPRECATION")
+              private fun requestWipe() {
+                  val lock = getSystemService(KeyguardManager::class.java)
+                      .createConfirmDeviceCredentialIntent("Confirm it is you", "Delete all ULTRON data")
+                  if (lock != null) {
+                      startActivityForResult(lock, 4)
+                  } else {
+                      AlertDialog.Builder(this).setTitle("Delete all ULTRON data?")
+                          .setPositiveButton("Delete") { _, _ -> wipe() }
+                          .setNegativeButton("Cancel", null).show()
+                  }
+              }
+
+              private fun wipe() {
+                  listOf("ai", "business", "builder", "voice", "BusinessActivity").forEach {
+                      getSharedPreferences(it, MODE_PRIVATE).edit().clear().apply()
+                  }
+                  chat.text = ""
+                  add("All saved data deleted.")
+              }
+
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode == 4) {
+                      if (resultCode == RESULT_OK) wipe()
+                      return
+                  }
+                  val uri = data?.data ?: return
+                  val title = AppBuilder.title(this) ?: return
+                  if (requestCode != 2 || resultCode != RESULT_OK) return
+                  try {
+                      contentResolver.openOutputStream(uri)!!.use { AppBuilder.export(title, it) }
+                      add("Project exported. Upload it to a new repository to build it.")
+                  } catch (e: Exception) {
+                      add("Export failed: ${e.message}")
+                  }
+              }
+
+              private fun button(label: String, action: () -> Unit) = Button(this).apply {
+                  text = label
+                  setOnClickListener { action() }
+              }
+
+              private fun add(line: String) {
+                  chat.append(line + "\n")
+                  scroll.post { scroll.fullScroll(ScrollView.FOCUS_DOWN) }
+              }
+
+              private fun show(state: String) {
+                  reactor.state = state
+                  val mic = if (state == "Off" || state == "Error") "off" else "on"
+                  status.text = "$state (microphone $mic)"
+              }
+
+              private fun start() {
+                  val wanted = mutableListOf(Manifest.permission.RECORD_AUDIO)
+                  if (Build.VERSION.SDK_INT >= 33) wanted.add(Manifest.permission.POST_NOTIFICATIONS)
+                  val missing = wanted.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+                  if (missing.isEmpty()) startForegroundService(Intent(this, VoiceService::class.java))
+                  else requestPermissions(missing.toTypedArray(), 1)
+              }
+
+              override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
+                  super.onRequestPermissionsResult(code, permissions, results)
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                      startForegroundService(Intent(this, VoiceService::class.java))
+                  } else {
+                      add("Microphone permission is needed for voice. Typed commands still work.")
+                  }
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  VoiceService.listener = { state, line ->
+                      show(state)
+                      if (line.isNotEmpty()) add(line)
+                  }
+                  show(VoiceService.state)
+              }
+
+              override fun onPause() {
+                  VoiceService.listener = null
+                  super.onPause()
+              }
+          }
+          ULTRON_EOF
+          mkdir -p app/src/main/java/com/ultron/ai
+          cat > app/src/main/java/com/ultron/ai/ReactorView.kt <<'ULTRON_EOF'
+          package com.ultron.ai
+
+          import android.content.Context
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.os.SystemClock
+          import android.view.View
+
+          class ReactorView(context: Context) : View(context) {
+              var state = "Off"
+              private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+              private val red = Color.rgb(255, 30, 45)
+
+              override fun onDraw(canvas: Canvas) {
+                  val t = SystemClock.uptimeMillis()
+                  val cx = width / 2f
+                  val cy = height / 2f
+                  val r = minOf(cx, cy) * 0.8f
+                  val active = state == "Listening" || state == "Speaking"
+                  val wave = Math.sin(t / if (active) 120.0 else 700.0).toFloat()
+                  val spin = if (state == "Off") 0f else (t % 6000) * 0.06f
+
+                  paint.color = red
+                  paint.style = Paint.Style.FILL
+                  for (i in 5 downTo 1) {
+                      paint.alpha = 30
+                      canvas.drawCircle(cx, cy, r * (0.12f * i + wave * 0.02f), paint)
+                  }
+                  paint.alpha = 255
+                  canvas.drawCircle(cx, cy, r * (0.2f + if (active) wave * 0.05f else 0f), paint)
+
+                  paint.style = Paint.Style.STROKE
+                  for (ring in 0..2) {
+                      val rr = r * (0.65f + ring * 0.17f)
+                      paint.strokeWidth = r * 0.035f
+                      val direction = if (ring % 2 == 0) 1 else -1
+                      for (seg in 0..2) {
+                          canvas.drawArc(cx - rr, cy - rr, cx + rr, cy + rr,
+                              spin * direction + seg * 120f, 70f + ring * 10f, false, paint)
+                      }
+                  }
+                  postInvalidateDelayed(32)
+              }
+          }
+          ULTRON_EOF
+          mkdir -p app/src/main/java/com/ultron/ai
+          cat > app/src/main/java/com/ultron/ai/SiteBuilder.kt <<'ULTRON_EOF'
+          package com.ultron.ai
+
+          import org.json.JSONArray
+
+          /** One-page website with a keyword FAQ chatbot. Runs without a server or API key. */
+          object SiteBuilder {
+              private fun escape(text: String) =
+                  text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+              fun build(name: String, about: String, faqText: String): String {
+                  val faq = JSONArray()
+                  faqText.lines().filter { "=" in it }.forEach {
+                      faq.put(JSONArray().put(it.substringBefore("=").trim()).put(it.substringAfter("=").trim()))
+                  }
+                  val data = faq.toString().replace("<", "\\u003c")
+                  return """<!doctype html>
+          <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+          <title>${escape(name)}</title>
+          <style>body{font-family:sans-serif;max-width:40rem;margin:auto;padding:1rem}input,button{font-size:1rem;padding:.6rem}#log p{border-bottom:1px solid #ccc;padding:.4rem 0}</style></head>
+          <body><h1>${escape(name)}</h1><p>${escape(about)}</p><h2>Ask us</h2><div id="log" aria-live="polite"></div>
+          <input id="q" aria-label="Your question"> <button id="b">Ask</button>
+          <script>
+          const faq = $data;
+          function say(t){const p=document.createElement('p');p.textContent=t;document.getElementById('log').appendChild(p)}
+          document.getElementById('b').onclick=function(){
+          const q=document.getElementById('q').value.toLowerCase();if(!q)return;say('You: '+q);
+          const hit=faq.find(f=>f[0].toLowerCase().split(',').some(k=>k.trim()&&q.includes(k.trim())));
+          say(hit?hit[1]:'Please contact us directly for that question.');document.getElementById('q').value=''};
+          </script></body></html>"""
+              }
+          }
+          ULTRON_EOF
+          mkdir -p app/src/main/java/com/ultron/ai
+          cat > app/src/main/java/com/ultron/ai/VoiceService.kt <<'ULTRON_EOF'
+          package com.ultron.ai
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.speech.RecognizerIntent
+          import android.speech.SpeechRecognizer
+          import android.speech.tts.TextToSpeech
+          import android.speech.tts.UtteranceProgressListener
+          import org.vosk.Model
+          import org.vosk.Recognizer
+          import org.vosk.android.RecognitionListener
+          import org.vosk.android.SpeechService
+          import org.vosk.android.StorageService
+          import java.util.Locale
+
+          /** Wake word (offline, Vosk) -> "Yes boss" -> Android speech recognition -> command -> reply. */
+          class VoiceService : Service(), RecognitionListener {
+              companion object {
+                  const val STOP = "com.ultron.ai.STOP"
+                  var state = "Off"
+                  var listener: ((String, String) -> Unit)? = null
+              }
+
+              private val main = Handler(Looper.getMainLooper())
+              private var model: Model? = null
+              private var wake: SpeechService? = null
+              private var recognizer: SpeechRecognizer? = null
+              private var tts: TextToSpeech? = null
+              private var started = false
+              private var alive = true
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (intent?.action == STOP) {
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  if (started) return START_NOT_STICKY
+                  started = true
+                  showNotification()
+                  update("Loading", "")
+                  tts = TextToSpeech(this) { status ->
+                      if (status == TextToSpeech.SUCCESS) main.post { tts?.setPitch(0.75f) }
+                      else update("Error", "Text-to-speech is unavailable.")
+                  }.apply {
+                      setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                          override fun onStart(id: String?) {}
+                          override fun onDone(id: String?) {
+                              main.post { if (id == "wake" || (id == "reply" && option("handsfree", true))) listenForCommand() else listenForWake() }
+                          }
+                          @Deprecated("Deprecated in Java")
+                          override fun onError(id: String?) {
+                              main.post { listenForWake() }
+                          }
+                      })
+                  }
+                  StorageService.unpack(this, "model-en-us", "model",
+                      { loaded: Model ->
+                          if (alive) {
+                              model = loaded
+                              listenForWake()
+                          }
+                      },
+                      { e -> update("Error", "Model failed: ${e.message}") })
+                  return START_NOT_STICKY
+              }
+
+              private fun option(name: String, fallback: Boolean) =
+                  getSharedPreferences("voice", MODE_PRIVATE).getBoolean(name, fallback)
+
+              private fun showNotification() {
+                  getSystemService(NotificationManager::class.java).createNotificationChannel(
+                      NotificationChannel("voice", "Microphone", NotificationManager.IMPORTANCE_LOW))
+                  val stop = PendingIntent.getService(this, 0,
+                      Intent(this, VoiceService::class.java).setAction(STOP), PendingIntent.FLAG_IMMUTABLE)
+                  val notification = Notification.Builder(this, "voice")
+                      .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                      .setContentTitle("ULTRON is using the microphone")
+                      .addAction(Notification.Action.Builder(null, "Stop listening", stop).build())
+                      .setOngoing(true)
+                      .build()
+                  if (Build.VERSION.SDK_INT >= 30) {
+                      startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                  } else {
+                      startForeground(1, notification)
+                  }
+              }
+
+              private fun update(newState: String, line: String) {
+                  state = newState
+                  listener?.invoke(newState, line)
+              }
+
+              private fun stopWake() {
+                  wake?.stop()
+                  wake?.shutdown()
+                  wake = null
+              }
+
+              private fun listenForWake() {
+                  if (!alive) return
+                  val loaded = model ?: return
+                  stopWake()
+                  try {
+                      val grammar = "[\"ultron\", \"ultra\", \"ultra on\", \"[unk]\"]"
+                      wake = SpeechService(Recognizer(loaded, 16000f, grammar), 16000f).also { it.startListening(this) }
+                      update("Waiting", "")
+                  } catch (e: Exception) {
+                      update("Error", "Microphone failed: ${e.message}")
+                  }
+              }
+
+              private fun check(json: String?) {
+                  if (wake != null && json != null && json.contains(if (getSharedPreferences("voice", MODE_PRIVATE).getBoolean("strict", false)) "ultron" else "ultr")) {
+                      stopWake()
+                      say("Yes, Boss.", "wake")
+                  }
+              }
+
+              override fun onPartialResult(hypothesis: String?) {}
+              override fun onResult(hypothesis: String?) = check(hypothesis)
+              override fun onFinalResult(hypothesis: String?) {}
+              override fun onTimeout() = listenForWake()
+              override fun onError(exception: Exception?) = update("Error", "Wake word: ${exception?.message}")
+
+              private fun say(text: String, id: String) {
+                  update("Speaking", "ULTRON: $text")
+                  tts?.language = Locale(if (option("hindi", false)) "hi" else "en", "IN")
+                  val result = tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, id)
+                  if (result != TextToSpeech.SUCCESS) listenForWake()
+              }
+
+              private fun listenForCommand() {
+                  if (!alive) return
+                  if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+                      say("Speech recognition is not available on this phone", "end")
+                      return
+                  }
+                  recognizer?.destroy()
+                  recognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
+                      setRecognitionListener(object : android.speech.RecognitionListener {
+                          override fun onResults(results: Bundle?) {
+                              val heard = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+                              if (heard == null) {
+                                  listenForWake()
+                              } else {
+                                  update("Thinking", "You: $heard")
+                                  if (heard.lowercase().trim() in listOf("stop", "bye", "stop listening", "bas", "बस", "रुको", "स्टॉप")) {
+                                      say("Okay Boss.", "end")
+                                      return
+                                  }
+                                  Assistant.ask(this@VoiceService, heard) { if (alive) say(it, "reply") }
+                              }
+                          }
+                          override fun onError(error: Int) = listenForWake()
+                          override fun onReadyForSpeech(params: Bundle?) = update("Listening", "")
+                          override fun onBeginningOfSpeech() {}
+                          override fun onRmsChanged(rmsdB: Float) {}
+                          override fun onBufferReceived(buffer: ByteArray?) {}
+                          override fun onEndOfSpeech() {}
+                          override fun onPartialResults(partialResults: Bundle?) {}
+                          override fun onEvent(eventType: Int, params: Bundle?) {}
+                      })
+                      startListening(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                          .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                          .putExtra(RecognizerIntent.EXTRA_LANGUAGE, if (option("hindi", false)) "hi-IN" else "en-IN"))
+                  }
+              }
+
+              override fun onDestroy() {
+                  alive = false
+                  stopWake()
+                  recognizer?.destroy()
+                  tts?.shutdown()
+                  update("Off", "")
+                  super.onDestroy()
+              }
+          }
+          ULTRON_EOF
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/icon.xml <<'ULTRON_EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+              <path android:fillColor="#000000" android:pathData="M0,0h108v108h-108z" />
+              <path android:strokeColor="#FF1E2D" android:strokeWidth="6" android:pathData="M54,22a32,32 0,1 1,-0.1 0z" />
+              <path android:fillColor="#FF1E2D" android:pathData="M54,40a14,14 0,1 1,-0.1 0z" />
+          </vector>
+          ULTRON_EOF
+          cat > build.gradle.kts <<'ULTRON_EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          ULTRON_EOF
+          cat > gradle.properties <<'ULTRON_EOF'
+          org.gradle.jvmargs=-Xmx2048m
+          ULTRON_EOF
+          cat > settings.gradle.kts <<'ULTRON_EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "UltronAI"
+          include(":app")
+          ULTRON_EOF
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Install Android SDK packages
+        run: |
+          manager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$manager" --licenses >/dev/null || true
+          "$manager" "platforms;android-34" "build-tools;34.0.0"
+      - name: Cache wake-word model
+        uses: actions/cache@v4
+        with:
+          path: app/src/main/assets/model-en-us
+          key: ${{ env.MODEL }}
+      - name: Download wake-word model
+        run: |
+          dir=app/src/main/assets/model-en-us
+          if [ ! -f "$dir/uuid" ]; then
+            curl -fL --retry 3 -o "$RUNNER_TEMP/model.zip" "https://alphacephei.com/vosk/models/$MODEL.zip"
+            unzip -q "$RUNNER_TEMP/model.zip" -d "$RUNNER_TEMP"
+            mkdir -p app/src/main/assets
+            rm -rf "$dir"
+            mv "$RUNNER_TEMP/$MODEL" "$dir"
+            echo "$MODEL" > "$dir/uuid"
+          fi
+      - name: Validate dependencies
+        run: gradle :app:dependencies --configuration debugRuntimeClasspath --no-daemon 2>&1 | tee dependencies.log
+        shell: bash
+      - name: Build debug APK
+        shell: bash
+        run: gradle assembleDebug --stacktrace --no-daemon 2>&1 | tee build.log
+      - name: Build signed release APK
+        if: env.HAS_KEY == 'true'
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          export KEYSTORE_FILE="$RUNNER_TEMP/release.jks"
+          echo "$KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_FILE"
+          trap 'rm -f "$KEYSTORE_FILE"' EXIT
+          gradle assembleRelease --stacktrace --no-daemon 2>&1 | tee -a build.log
+      - name: Verify APK files
+        shell: bash
+        run: |
+          mkdir -p apk
+          find app/build/outputs/apk -name '*.apk' ! -name '*unsigned*' -exec cp {} apk/ \;
+          test -f apk/app-debug.apk
+          for file in apk/*.apk; do
+            unzip -tq "$file"
+            "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify "$file"
+            unzip -l "$file" | grep 'assets/model-en-us/uuid' >/dev/null
+          done
+          (cd apk && sha256sum *.apk > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ultron-apk-${{ github.run_number }}-${{ github.run_attempt }}
+          path: apk/
+          if-no-files-found: error
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-${{ github.run_number }}-${{ github.run_attempt }}
+          path: '*.log'
+          if-no-files-found: ignore
+      - name: Summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## Build: ${{ job.status }}"
+            if [ -d apk ]; then ls -lh apk; fi
+            if [ "${{ job.status }}" != "success" ] && [ -f build.log ]; then
+              echo '```'
+              grep -E '^e: |error:|What went wrong' build.log | head -n 30 || true
+              tail -n 30 build.log
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
